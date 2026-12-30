@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+	<TargetFramework>net8.0</TargetFramework>
+	<Nullable>enable</Nullable>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<UserSecretsId>dotnet-ReachOutRosterDataBroker-8c107400-de54-4ddd-8b6c-009648911a7c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+	<PackageReference Include="ExcelDataReader" Version="3.9.0" />
+	<PackageReference Include="FluentFTP" Version="52.1.0" />
+	<PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.3" />
+	<PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
+	<PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.1" />
+	<PackageReference Include="NLog.Extensions.Hosting" Version="5.5.0" />
+	<PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+	<None Update="nlog.config" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
