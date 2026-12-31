@@ -1,36 +1,11 @@
 using ClosedXML.Excel;
-using Microsoft.Extensions.Options;
-using ReachOutRosterDataBroker.Models;
-using ReachOutRosterDataBroker.Options;
 using ReachOutRosterDataBroker.Services;
 
 namespace ReachOutRosterDataBroker.Tests;
 
 public static class TestHelpers
 {
-    public static RosterOptions DefaultOptions() => new()
-    {
-        SheetName = "Master Roster",
-        KeyColumn = "Email",
-        ColumnMappings = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["First Name"] = "FirstName",
-            ["Last Name"] = "LastName",
-            ["Role"] = "JobTitle",
-            ["Phone - Primary Home"] = "PhoneNumber",
-            ["Primary Home Address - Line 1"] = "AssayShippingStreetAddress1",
-            ["Primary Home Address - Line 2"] = "AssayShippingStreetAddress2",
-            ["Primary Home Address - City"] = "AssayShippingCity",
-            ["Primary Home State/Province"] = "AssayShippingState",
-            ["Primary Home Address - Postal Code"] = "AssayShippingPostalCode",
-            ["Work Email"] = "Email"
-        },
-        ZeroAsEmptyColumns = new() { "Primary Home Address - Line 2" },
-        ZeroPadColumns = new(StringComparer.OrdinalIgnoreCase) { ["Primary Home Address - Postal Code"] = 5 }
-    };
-
-    public static RosterExcelReader CreateReader(RosterOptions? options = null) =>
-        new(Microsoft.Extensions.Options.Options.Create(options ?? DefaultOptions()));
+    public static RosterExcelReader CreateReader() => new();
 
     public static readonly string[] Headers =
     {

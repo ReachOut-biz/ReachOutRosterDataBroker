@@ -1,330 +1,169 @@
 using System.Data;
-using System.Globalization;
-using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
-using Microsoft.Extensions.Options;
 using ReachOutRosterDataBroker.Models;
-using ReachOutRosterDataBroker.Options;
 
 namespace ReachOutRosterDataBroker.Services;
 
 public interface IRosterRepository
 {
-    Task<RosterImportSummary> UpsertAsync(IReadOnlyList<RosterRow> rows, CancellationToken cancellationToken);
+    Task<RosterImportSummary> UpsertAsync(IReadOnlyList<RosterUser> users, CancellationToken cancellationToken);
 }
 
 public sealed class RosterRepository : IRosterRepository
 {
-    private static readonly Regex TableNamePattern = new(@"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)?$", RegexOptions.Compiled);
+    // ac_Users.StoreId given to users created for roster emails
+    private const int StoreId = 1;
 
-    private readonly RosterOptions _options;
+    // Per roster user:
+    // 1. Find the ac_Users user by email. Existing users are never modified. When an email belongs to several
+    //    users (aliases, test accounts) prefer a real account whose UserName is that email, then an approved
+    //    one, then the oldest. When none exists, create one.
+    // 2. Update the bl_RosterUsers row with the same Email, or insert it.
+    private const string UpsertSql = @"
+        SET NOCOUNT ON;
+        DECLARE @UserId INT, @UserCreated BIT = 0, @RosterInserted BIT = 0;
+
+        SELECT TOP (1) @UserId = UserId
+        FROM dbo.ac_Users
+        WHERE LoweredEmail = @LoweredEmail OR LoweredUserName = @LoweredEmail
+        ORDER BY
+            IsAnonymous,
+            CASE WHEN LoweredEmail = @LoweredEmail AND LoweredUserName = @LoweredEmail THEN 0
+                 WHEN LoweredEmail = @LoweredEmail THEN 1
+                 ELSE 2 END,
+            IsApproved DESC,
+            UserId;
+
+        IF @UserId IS NULL
+        BEGIN
+            INSERT INTO dbo.ac_Users
+                (StoreId, UserName, LoweredUserName, Email, LoweredEmail, IsApproved, IsAnonymous, IsLockedOut,
+                 CreateDate, FailedPasswordAttemptCount, FailedPasswordAnswerAttemptCount, TaxExemptionType, PrimaryWishlistId)
+            VALUES
+                (@StoreId, @Email, @LoweredEmail, @Email, @LoweredEmail, 1, 0, 0,
+                 GETDATE(), 0, 0, 0, 0);
+
+            SET @UserId = CAST(SCOPE_IDENTITY() AS INT);
+            SET @UserCreated = 1;
+        END
+
+        UPDATE dbo.bl_RosterUsers
+        SET UserId = @UserId,
+            FirstName = @FirstName,
+            LastName = @LastName,
+            RoleName = @RoleName,
+            Phone = @Phone,
+            AddressLine1 = @AddressLine1,
+            AddressLine2 = @AddressLine2,
+            City = @City,
+            StateProvince = @StateProvince,
+            PostalCode = @PostalCode,
+            Country = @Country
+        WHERE Email = @Email;
+
+        IF @@ROWCOUNT = 0
+        BEGIN
+            INSERT INTO dbo.bl_RosterUsers
+                (UserId, FirstName, LastName, RoleName, Phone, AddressLine1, AddressLine2, City, StateProvince, PostalCode, Country, Email)
+            VALUES
+                (@UserId, @FirstName, @LastName, @RoleName, @Phone, @AddressLine1, @AddressLine2, @City, @StateProvince, @PostalCode, @Country, @Email);
+
+            SET @RosterInserted = 1;
+        END
+
+        SELECT @UserId, @UserCreated, @RosterInserted;";
+
     private readonly string _connectionString;
 
-    public RosterRepository(IOptions<RosterOptions> options, IConfiguration configuration)
+    public RosterRepository(IConfiguration configuration)
     {
-        _options = options.Value;
         _connectionString = configuration.GetConnectionString("RosterDb") ?? string.Empty;
     }
 
-    public async Task<RosterImportSummary> UpsertAsync(IReadOnlyList<RosterRow> rows, CancellationToken cancellationToken)
+    // Each row is saved in its own transaction (user created + roster row), so a row that fails is rolled back
+    // and reported in the summary's Errors while the other rows are still saved
+    public async Task<RosterImportSummary> UpsertAsync(IReadOnlyList<RosterUser> users, CancellationToken cancellationToken)
     {
-        var table = QuoteTableName(_options.TableName);
-
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(UpsertSql, connection) { CommandTimeout = 120 };
 
-        var schema = await LoadSchemaAsync(connection, cancellationToken);
-        var targetColumns = ResolveTargetColumns(schema);
-        var keyColumn = targetColumns.First(c => c.Equals(_options.KeyColumn, StringComparison.OrdinalIgnoreCase));
+        command.Parameters.Add("@StoreId", SqlDbType.Int).Value = StoreId;
+        // Sizes match the bl_RosterUsers columns
+        var email = AddText(command, "@Email", 255);
+        var loweredEmail = AddText(command, "@LoweredEmail", 255);
+        var firstName = AddText(command, "@FirstName", 50);
+        var lastName = AddText(command, "@LastName", 50);
+        var roleName = AddText(command, "@RoleName", 50);
+        var phone = AddText(command, "@Phone", 30);
+        var addressLine1 = AddText(command, "@AddressLine1", 150);
+        var addressLine2 = AddText(command, "@AddressLine2", 150);
+        var city = AddText(command, "@City", 100);
+        var stateProvince = AddText(command, "@StateProvince", 100);
+        var postalCode = AddText(command, "@PostalCode", 20);
+        var country = AddText(command, "@Country", 100);
 
-        var warnings = new List<string>();
-        var prepared = new List<Dictionary<string, object?>>();
-        foreach (var row in rows)
+        int inserted = 0, updated = 0, usersCreated = 0;
+        var errors = new List<string>();
+        foreach (var user in users)
         {
-            if (TryPrepare(row, targetColumns, schema, keyColumn, warnings, out var values))
+            email.Value = user.Email;
+            loweredEmail.Value = user.Email.ToLowerInvariant();
+            firstName.Value = DbValue(user.FirstName);
+            lastName.Value = DbValue(user.LastName);
+            roleName.Value = DbValue(user.RoleName);
+            phone.Value = DbValue(user.Phone);
+            addressLine1.Value = DbValue(user.AddressLine1);
+            addressLine2.Value = DbValue(user.AddressLine2);
+            city.Value = DbValue(user.City);
+            stateProvince.Value = DbValue(user.StateProvince);
+            postalCode.Value = DbValue(user.PostalCode);
+            country.Value = DbValue(user.Country);
+
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
+            command.Transaction = transaction;
+            try
             {
-                prepared.Add(values);
-            }
-        }
-
-        var sql = BuildUpsertSql(table, targetColumns, keyColumn);
-        var inserted = 0;
-        var updated = 0;
-
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        await using var command = new SqlCommand(sql, connection, transaction) { CommandTimeout = 120 };
-        for (var i = 0; i < targetColumns.Count; i++)
-        {
-            var info = schema[targetColumns[i]];
-            var parameter = new SqlParameter($"@p{i}", info.SqlDbType);
-            if (info.Size.HasValue)
-            {
-                parameter.Size = info.Size.Value;
-            }
-
-            command.Parameters.Add(parameter);
-        }
-
-        foreach (var values in prepared)
-        {
-            for (var i = 0; i < targetColumns.Count; i++)
-            {
-                command.Parameters[i].Value = values[targetColumns[i]] ?? DBNull.Value;
-            }
-
-            var wasInserted = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken)) == 1;
-            if (wasInserted)
-            {
-                inserted++;
-            }
-            else
-            {
-                updated++;
-            }
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        return new RosterImportSummary(inserted, updated, warnings);
-    }
-
-    private static string BuildUpsertSql(string table, IReadOnlyList<string> columns, string keyColumn)
-    {
-        var keyIndex = columns.ToList().FindIndex(c => c.Equals(keyColumn, StringComparison.OrdinalIgnoreCase));
-
-        var sql = new StringBuilder();
-        sql.Append("UPDATE ").Append(table).Append(" SET ");
-        sql.Append(string.Join(", ", columns
-            .Select((c, i) => (c, i))
-            .Where(x => x.i != keyIndex)
-            .Select(x => $"[{x.c}] = @p{x.i}")));
-        sql.Append($" WHERE [{keyColumn}] = @p{keyIndex}; ");
-        sql.Append("IF @@ROWCOUNT = 0 BEGIN INSERT INTO ").Append(table).Append(" (");
-        sql.Append(string.Join(", ", columns.Select(c => $"[{c}]")));
-        sql.Append(") VALUES (");
-        sql.Append(string.Join(", ", columns.Select((_, i) => $"@p{i}")));
-        sql.Append("); SELECT 1; END ELSE SELECT 0;");
-        return sql.ToString();
-    }
-
-    private List<string> ResolveTargetColumns(Dictionary<string, ColumnInfo> schema)
-    {
-        var requested = _options.ColumnMappings.Values
-            .Concat(_options.StaticValues.Keys)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        // FullName is derived from first + last name when the table has it and it is not mapped explicitly
-        if (!requested.Contains("FullName", StringComparer.OrdinalIgnoreCase) && schema.ContainsKey("FullName")
-            && requested.Contains("FirstName", StringComparer.OrdinalIgnoreCase)
-            && requested.Contains("LastName", StringComparer.OrdinalIgnoreCase))
-        {
-            requested.Add("FullName");
-        }
-
-        var problems = new List<string>();
-        var resolved = new List<string>();
-        foreach (var name in requested)
-        {
-            if (!schema.TryGetValue(name, out var info))
-            {
-                problems.Add($"'{name}' does not exist in {_options.TableName}");
-            }
-            else if (info.IsComputed || info.IsIdentity)
-            {
-                problems.Add($"'{name}' is computed/identity and cannot be written");
-            }
-            else
-            {
-                resolved.Add(info.Name);
-            }
-        }
-
-        if (!resolved.Contains(_options.KeyColumn, StringComparer.OrdinalIgnoreCase))
-        {
-            problems.Add($"KeyColumn '{_options.KeyColumn}' is not one of the mapped columns");
-        }
-
-        if (problems.Count > 0)
-        {
-            throw new InvalidOperationException("Roster column configuration is invalid: " + string.Join("; ", problems) + ".");
-        }
-
-        return resolved;
-    }
-
-    private bool TryPrepare(
-        RosterRow row,
-        IReadOnlyList<string> columns,
-        Dictionary<string, ColumnInfo> schema,
-        string keyColumn,
-        List<string> warnings,
-        out Dictionary<string, object?> values)
-    {
-        values = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var column in columns)
-        {
-            object? raw;
-            if (_options.StaticValues.TryGetValue(column, out var constant))
-            {
-                raw = constant;
-            }
-            else if (row.Values.TryGetValue(column, out var cell))
-            {
-                raw = cell;
-            }
-            else if (column.Equals("FullName", StringComparison.OrdinalIgnoreCase))
-            {
-                raw = string.Join(' ', new[] { row.Values.GetValueOrDefault("FirstName"), row.Values.GetValueOrDefault("LastName") }
-                    .Select(v => v?.ToString())
-                    .Where(v => !string.IsNullOrWhiteSpace(v)));
-                if ((string)raw == string.Empty)
+                int userId;
+                bool userCreated, rosterInserted;
+                await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                 {
-                    raw = null;
-                }
-            }
-            else
-            {
-                raw = null;
-            }
-
-            if (!TryConvert(raw, schema[column], out var converted, out var problem))
-            {
-                warnings.Add($"Row {row.RowNumber}: skipped, {column}: {problem}");
-                return false;
-            }
-
-            if (converted is string text && schema[column].MaxLength is int max && text.Length > max)
-            {
-                if (column.Equals(keyColumn, StringComparison.OrdinalIgnoreCase))
-                {
-                    warnings.Add($"Row {row.RowNumber}: skipped, key '{text}' is longer than the {max} characters allowed in {column}.");
-                    return false;
+                    await reader.ReadAsync(cancellationToken);
+                    userId = reader.GetInt32(0);
+                    userCreated = reader.GetBoolean(1);
+                    rosterInserted = reader.GetBoolean(2);
                 }
 
-                warnings.Add($"Row {row.RowNumber}: {column} truncated to {max} characters.");
-                converted = text[..max];
+                await transaction.CommitAsync(cancellationToken);
+
+                user.UserId = userId;
+                usersCreated += userCreated ? 1 : 0;
+                if (rosterInserted)
+                {
+                    inserted++;
+                }
+                else
+                {
+                    updated++;
+                }
             }
-
-            values[column] = converted;
-        }
-
-        return true;
-    }
-
-    private static bool TryConvert(object? raw, ColumnInfo info, out object? converted, out string problem)
-    {
-        converted = null;
-        problem = string.Empty;
-
-        if (raw is null)
-        {
-            return true;
-        }
-
-        switch (info.SqlDbType)
-        {
-            case SqlDbType.DateTime or SqlDbType.DateTime2 or SqlDbType.SmallDateTime or SqlDbType.Date:
-                if (raw is DateTime date)
-                {
-                    converted = date;
-                    return true;
-                }
-
-                if (DateTime.TryParse(raw.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
-                {
-                    converted = parsed;
-                    return true;
-                }
-
-                problem = $"'{raw}' is not a valid date";
-                return false;
-
-            case SqlDbType.Int or SqlDbType.BigInt or SqlDbType.SmallInt or SqlDbType.TinyInt:
-                if (long.TryParse(raw.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
-                {
-                    converted = info.SqlDbType == SqlDbType.BigInt ? number : (object)(int)number;
-                    return true;
-                }
-
-                problem = $"'{raw}' is not a valid whole number";
-                return false;
-
-            case SqlDbType.Bit:
-                if (raw is bool flag)
-                {
-                    converted = flag;
-                    return true;
-                }
-
-                if (bool.TryParse(raw.ToString(), out var parsedFlag))
-                {
-                    converted = parsedFlag;
-                    return true;
-                }
-
-                problem = $"'{raw}' is not a valid boolean";
-                return false;
-
-            default:
-                converted = raw is DateTime dt ? dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : raw.ToString();
-                return true;
-        }
-    }
-
-    private async Task<Dictionary<string, ColumnInfo>> LoadSchemaAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        const string sql = @"
-            SELECT c.name, t.name AS type_name, c.max_length, c.is_computed, c.is_identity
-            FROM sys.columns c
-            INNER JOIN sys.types t ON t.user_type_id = c.user_type_id
-            WHERE c.object_id = OBJECT_ID(@table)";
-
-        var schema = new Dictionary<string, ColumnInfo>(StringComparer.OrdinalIgnoreCase);
-        await using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@table", SqlDbType.NVarChar, 256).Value = _options.TableName;
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var typeName = reader.GetString(1);
-            if (!Enum.TryParse<SqlDbType>(typeName, ignoreCase: true, out var sqlDbType))
+            catch (SqlException ex) when (connection.State == ConnectionState.Open)
             {
-                sqlDbType = SqlDbType.NVarChar;
+                // A lost connection is not caught: it fails the file, which stays on the FTP server and is retried
+                if (transaction.Connection is not null)
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                }
+
+                errors.Add($"Row not added to bl_RosterUsers for '{user.Email}' ({user.FirstName} {user.LastName}). {ex.Message}");
             }
-
-            var bytes = (int)reader.GetInt16(2);
-            int? size = sqlDbType switch
-            {
-                SqlDbType.VarChar or SqlDbType.Char => bytes,
-                SqlDbType.NVarChar or SqlDbType.NChar => bytes < 0 ? bytes : bytes / 2,
-                _ => null
-            };
-
-            schema[reader.GetString(0)] = new ColumnInfo(reader.GetString(0), sqlDbType, size, reader.GetBoolean(3), reader.GetBoolean(4));
         }
 
-        if (schema.Count == 0)
-        {
-            throw new InvalidOperationException($"Table {_options.TableName} was not found or has no readable columns.");
-        }
-
-        return schema;
+        return new RosterImportSummary(inserted, updated, usersCreated, errors);
     }
 
-    private static string QuoteTableName(string tableName)
-    {
-        if (!TableNamePattern.IsMatch(tableName))
-        {
-            throw new InvalidOperationException($"Roster:TableName '{tableName}' is not a valid [schema.]table name.");
-        }
+    private static SqlParameter AddText(SqlCommand command, string name, int size) =>
+        command.Parameters.Add(name, SqlDbType.NVarChar, size);
 
-        return string.Join('.', tableName.Split('.').Select(part => $"[{part}]"));
-    }
-
-    private sealed record ColumnInfo(string Name, SqlDbType SqlDbType, int? Size, bool IsComputed, bool IsIdentity)
-    {
-        // -1 means (max); no length limit to enforce
-        public int? MaxLength => Size is > 0 ? Size : null;
-    }
+    private static object DbValue(string? value) => (object?)value ?? DBNull.Value;
 }

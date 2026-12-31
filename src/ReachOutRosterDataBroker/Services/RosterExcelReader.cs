@@ -1,9 +1,6 @@
 using System.Globalization;
-using System.Net.Mail;
 using ExcelDataReader;
-using Microsoft.Extensions.Options;
 using ReachOutRosterDataBroker.Models;
-using ReachOutRosterDataBroker.Options;
 
 namespace ReachOutRosterDataBroker.Services;
 
@@ -14,17 +11,33 @@ public interface IRosterExcelReader
 
 public sealed class RosterExcelReader : IRosterExcelReader
 {
+    public const string SheetName = "Master Roster";
+
+    // Column headers expected in the first row of the sheet
+    public static class Headers
+    {
+        public const string FirstName = "First Name";
+        public const string LastName = "Last Name";
+        public const string Role = "Role";
+        public const string Phone = "Phone - Primary Home";
+        public const string AddressLine1 = "Primary Home Address - Line 1";
+        public const string AddressLine2 = "Primary Home Address - Line 2";
+        public const string City = "Primary Home Address - City";
+        public const string StateProvince = "Primary Home State/Province";
+        public const string PostalCode = "Primary Home Address - Postal Code";
+        public const string Country = "Primary Home Address - Country";
+        public const string WorkEmail = "Work Email";
+
+        public static readonly string[] All =
+        {
+            FirstName, LastName, Role, Phone, AddressLine1, AddressLine2, City, StateProvince, PostalCode, Country, WorkEmail
+        };
+    }
+
     static RosterExcelReader()
     {
         // ExcelDataReader needs code page encodings (e.g. 1252) that .NET does not register by default
         System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
-    }
-
-    private readonly RosterOptions _options;
-
-    public RosterExcelReader(IOptions<RosterOptions> options)
-    {
-        _options = options.Value;
     }
 
     public RosterReadResult Read(Stream stream)
@@ -32,72 +45,50 @@ public sealed class RosterExcelReader : IRosterExcelReader
         using var reader = ExcelReaderFactory.CreateReader(stream);
         SelectSheet(reader);
 
-        var headers = ReadHeaders(reader);
-        var columnIndexes = ResolveMappedColumns(headers);
-        var zeroAsEmpty = new HashSet<string>(_options.ZeroAsEmptyColumns, StringComparer.OrdinalIgnoreCase);
-
-        var warnings = new List<string>();
-        var rowsByKey = new Dictionary<string, RosterRow>(StringComparer.OrdinalIgnoreCase);
-        var order = new List<string>();
-        var rowNumber = _options.HeaderRow;
+        var columns = ReadHeaderRow(reader);
+        var skippedRows = new List<string>();
+        var rows = new List<RosterFileRow>();
+        var rowNumber = 1;
 
         while (reader.Read())
         {
             rowNumber++;
-            var values = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            var hasData = false;
-
-            foreach (var (excelHeader, (dbColumn, index)) in columnIndexes)
-            {
-                var value = index < reader.FieldCount ? Normalize(excelHeader, reader.GetValue(index), zeroAsEmpty) : null;
-                values[dbColumn] = value;
-                hasData |= value is not null;
-            }
-
-            if (!hasData)
+            var cells = Headers.All.ToDictionary(h => h, h => columns[h] < reader.FieldCount ? Normalize(reader.GetValue(columns[h])) : null);
+            if (cells.Values.All(v => v is null))
             {
                 continue;
             }
 
-            var key = values.GetValueOrDefault(_options.KeyColumn) as string;
-            if (string.IsNullOrEmpty(key))
+            var email = cells[Headers.WorkEmail];
+            if (email is null)
             {
-                warnings.Add($"Row {rowNumber}: skipped, '{_options.KeyColumn}' is empty.");
+                skippedRows.Add($"Row {rowNumber} ({cells[Headers.FirstName]} {cells[Headers.LastName]}) not added, '{Headers.WorkEmail}' is empty.");
                 continue;
             }
 
-            if (_options.KeyColumn.Equals("Email", StringComparison.OrdinalIgnoreCase) && !MailAddress.TryCreate(key, out _))
-            {
-                warnings.Add($"Row {rowNumber}: skipped, '{key}' is not a valid email address.");
-                continue;
-            }
-
-            if (rowsByKey.ContainsKey(key))
-            {
-                warnings.Add($"Row {rowsByKey[key].RowNumber}: superseded by duplicate '{key}' on row {rowNumber}.");
-            }
-            else
-            {
-                order.Add(key);
-            }
-
-            rowsByKey[key] = new RosterRow(rowNumber, values);
+            rows.Add(new RosterFileRow(
+                cells[Headers.FirstName],
+                cells[Headers.LastName],
+                cells[Headers.Role],
+                cells[Headers.Phone],
+                cells[Headers.AddressLine1],
+                cells[Headers.AddressLine2],
+                cells[Headers.City],
+                cells[Headers.StateProvince],
+                cells[Headers.PostalCode],
+                cells[Headers.Country],
+                email));
         }
 
-        return new RosterReadResult(order.Select(k => rowsByKey[k]).ToList(), warnings);
+        return new RosterReadResult(rows, skippedRows);
     }
 
-    private void SelectSheet(IExcelDataReader reader)
+    private static void SelectSheet(IExcelDataReader reader)
     {
-        if (string.IsNullOrWhiteSpace(_options.SheetName))
-        {
-            return;
-        }
-
         var names = new List<string>();
         do
         {
-            if (string.Equals(reader.Name, _options.SheetName, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(reader.Name, SheetName, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
@@ -106,94 +97,40 @@ public sealed class RosterExcelReader : IRosterExcelReader
         }
         while (reader.NextResult());
 
-        throw new RosterFileException($"Sheet '{_options.SheetName}' was not found. Sheets in file: {string.Join(", ", names)}.");
+        throw new RosterFileException($"Sheet '{SheetName}' was not found. Sheets in file: {string.Join(", ", names)}.");
     }
 
-    private Dictionary<string, int> ReadHeaders(IExcelDataReader reader)
+    // Returns header -> column index for every expected header
+    private static Dictionary<string, int> ReadHeaderRow(IExcelDataReader reader)
     {
-        for (var i = 0; i < _options.HeaderRow; i++)
+        if (!reader.Read())
         {
-            if (!reader.Read())
-            {
-                throw new RosterFileException($"The sheet has fewer than {_options.HeaderRow} rows; no header row found.");
-            }
+            throw new RosterFileException("The sheet is empty; no header row found.");
         }
 
-        var headers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var found = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < reader.FieldCount; i++)
         {
             var text = Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture)?.Trim();
             if (!string.IsNullOrEmpty(text))
             {
-                headers.TryAdd(text, i);
+                found.TryAdd(text, i);
             }
         }
 
-        return headers;
-    }
-
-    private Dictionary<string, (string DbColumn, int Index)> ResolveMappedColumns(Dictionary<string, int> headers)
-    {
-        var resolved = new Dictionary<string, (string, int)>(StringComparer.OrdinalIgnoreCase);
-        var missing = new List<string>();
-
-        foreach (var (excelHeader, dbColumn) in _options.ColumnMappings)
-        {
-            if (headers.TryGetValue(excelHeader.Trim(), out var index))
-            {
-                resolved[excelHeader] = (dbColumn, index);
-            }
-            else
-            {
-                missing.Add(excelHeader);
-            }
-        }
-
+        var missing = Headers.All.Where(h => !found.ContainsKey(h)).ToList();
         if (missing.Count > 0)
         {
-            throw new RosterFileException($"Expected column(s) not found in header row {_options.HeaderRow}: {string.Join(", ", missing)}.");
+            throw new RosterFileException($"Expected column(s) not found in the header row: {string.Join(", ", missing)}.");
         }
 
-        return resolved;
+        return Headers.All.ToDictionary(h => h, h => found[h]);
     }
 
-    private object? Normalize(string excelHeader, object? raw, HashSet<string> zeroAsEmpty)
+    // Trimmed cell text; empty cells become null
+    private static string? Normalize(object? raw)
     {
-        switch (raw)
-        {
-            case null:
-            case DBNull:
-                return null;
-            case DateTime date:
-                return date;
-            case bool flag:
-                return flag;
-        }
-
-        var text = raw switch
-        {
-            string s => s.Trim(),
-            double d => FormatNumber(d),
-            float f => FormatNumber(f),
-            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
-            _ => Convert.ToString(raw, CultureInfo.InvariantCulture)?.Trim() ?? string.Empty
-        };
-
-        if (text.Length == 0 || (text == "0" && zeroAsEmpty.Contains(excelHeader)))
-        {
-            return null;
-        }
-
-        if (_options.ZeroPadColumns.TryGetValue(excelHeader, out var width) && text.All(char.IsDigit))
-        {
-            text = text.PadLeft(width, '0');
-        }
-
-        return text;
+        var text = Convert.ToString(raw, CultureInfo.InvariantCulture)?.Trim();
+        return string.IsNullOrEmpty(text) ? null : text;
     }
-
-    private static string FormatNumber(double value) =>
-        value == Math.Floor(value) && Math.Abs(value) < 1e15
-            ? ((long)value).ToString(CultureInfo.InvariantCulture)
-            : value.ToString("R", CultureInfo.InvariantCulture);
 }

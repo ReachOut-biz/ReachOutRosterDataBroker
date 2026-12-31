@@ -1,39 +1,56 @@
 # ReachOutRosterDataBroker
 
-.NET 8 Windows service that imports the Vertex roster spreadsheet (SU-2542) into the `bl_Roster` table.
+.NET 8 Windows service that imports the Vertex roster spreadsheet (SU-2542) into the `bl_RosterUsers` table, linking each row to an `ac_Users` user.
 
-Every `Broker:PollFrequencyMinutes` minutes (and once at startup when `Broker:RunOnStartup` is true) it:
+Every `Broker:JobIntervalMinutes` minutes (and once at startup when `Broker:RunOnStartup` is true) it:
 
-1. Connects to the FTP server and lists files in `Ftp:RemoteFolder` matching `Ftp:FilePattern` (oldest first).
-2. Downloads each file and reads the `Roster:SheetName` sheet with [ExcelDataReader](https://github.com/ExcelDataReader/ExcelDataReader).
-3. Upserts the rows into `Roster:TableName` in a single transaction, matching on `Roster:KeyColumn` (`Email`): existing rows are updated, new ones inserted. Rows are never deleted.
-4. Moves the file to `<RemoteFolder>/processed` (timestamp prefixed).
+1. Connects to the FTP server and lists files in `Ftp:RemoteFolder` matching `Ftp:FilePattern` (oldest first). A file already recorded in `bl_RosterFileImports` as processed (same name, size and FTP modified time) is not imported again; it is only moved to the processed folder.
+2. Downloads each file and reads the `Master Roster` sheet with [ExcelDataReader](https://github.com/ExcelDataReader/ExcelDataReader) into `RosterFileRow` objects, which are mapped to `RosterUser` entities (`bl_RosterUsers`).
+3. Upserts the users into `dbo.bl_RosterUsers` matching on `Email`: existing rows are updated, new ones inserted. Rows are never deleted. Each row is saved in its own transaction, so a row that fails is rolled back and logged while the other rows are still saved.
+   For every row the email is looked up in `ac_Users` (`LoweredEmail`, falling back to `LoweredUserName`) and its `UserId` is stored. Existing users are never modified. When no user exists one is created (UserName = Email, StoreId 1, approved, no password); it is rolled back with its roster row if that row fails. When several users share an email, a non-anonymous account whose UserName is that email wins, then an approved one, then the lowest `UserId`.
+4. Adds a row to `dbo.bl_RosterFileImports` (file name, processed date, status, error count and error details) and moves the file to `<RemoteFolder>/processed` (timestamp prefixed).
+
+## File tracking (`bl_RosterFileImports`)
+
+Create the table once with [`database\bl_RosterFileImports.sql`](database/bl_RosterFileImports.sql). One row is written per file:
+
+| Status | Meaning | ErrorCount / ErrorDetails |
+|---|---|---|
+| `Processed` | Every row was added | 0 / NULL |
+| `ProcessedWithErrors` | Imported, but some rows were not added | Number of rows not added / one line per row with the reason |
+| `Failed` | File rejected and moved to `failed` | Reason the file was rejected, plus any rows without an email |
+
+FTP or database outages are not recorded there (the file is retried on the next cycle); they are only written to the log file.
 
 Failure handling:
 
-- Unusable file (sheet or mapped column missing, no valid rows): logged as an error and moved to `<RemoteFolder>/failed`.
+- Unusable file (sheet or expected column missing, no valid rows): logged as an error and moved to `<RemoteFolder>/failed`.
 - FTP or database problems: logged and the file stays in place, so the next cycle retries it (the upsert is idempotent).
-- Rows with an empty/invalid email are skipped with a warning; duplicate emails in one file keep the last row; values longer than the column are truncated with a warning.
+- Every row that is not added is logged as an error with the reason and saved in `bl_RosterFileImports.ErrorDetails`: rows without an email (row number and name), and rows the database rejects (email, name and SQL error). If an email appears twice in a file, the later row updates the earlier one.
 
-## Column mapping (`Roster:ColumnMappings`, Excel header -> `bl_Roster` column)
+## Column mapping (Excel header -> `bl_RosterUsers` column)
 
-| Excel | bl_Roster |
+The mapping is defined in code: the headers in `RosterExcelReader.Headers`, the table in `Models\RosterUser.cs`, and the conversion in `RosterUserMapper`.
+
+| Excel | bl_RosterUsers |
 |---|---|
 | First Name | FirstName |
 | Last Name | LastName |
-| (derived) | FullName = First + Last |
-| Role | JobTitle |
-| Phone - Primary Home | PhoneNumber |
-| Primary Home Address - Line 1 / Line 2 | AssayShippingStreetAddress1 / 2 |
-| Primary Home Address - City | AssayShippingCity |
-| Primary Home State/Province | AssayShippingState |
-| Primary Home Address - Postal Code | AssayShippingPostalCode |
+| Role | RoleName |
+| Phone - Primary Home | Phone |
+| Primary Home Address - Line 1 / Line 2 | AddressLine1 / AddressLine2 |
+| Primary Home Address - City | City |
+| Primary Home State/Province | StateProvince |
+| Primary Home Address - Postal Code | PostalCode |
+| Primary Home Address - Country | Country |
 | Work Email | Email |
-| (constant, `Roster:StaticValues`) | Status = `Active` |
+| (looked up / created in `ac_Users` by email) | UserId |
 
-The mapping is configuration only. On every run the target table is inspected; a mapped column that does not exist (or is computed/identity) stops the import with a clear error. `Country` has no column and is not imported. `ZeroAsEmptyColumns` turns the `0` the sheet holds for blank address line 2 into NULL; `ZeroPadColumns` restores leading zeros on ZIP codes.
+Values are stored as provided in the file: text is trimmed and empty cells become NULL, nothing else is changed. A layout change (renamed column, new table column) needs a code change and redeploy.
 
 ## Configuration
+
+`appsettings.json` connects to the local `vertex_prod` database with Windows authentication (`Server=.`). When installed as a service, the service account must have a SQL login with read/write access to `ac_Users`, `bl_RosterUsers` and `bl_RosterFileImports`.
 
 Keep credentials out of `appsettings.json`. Put them in `appsettings.Production.json` (git-ignored) next to the executable, user secrets, or environment variables (`Ftp__Password`, `ConnectionStrings__RosterDb`):
 
@@ -53,4 +70,4 @@ sc.exe create ReachOutRosterDataBroker binPath= "C:\Services\ReachOutRosterDataB
 sc.exe start ReachOutRosterDataBroker
 ```
 
-Logs are written to `logs\<date>.log` beside the executable (NLog, `nlog.config`). When run from the console (`dotnet run`) it behaves the same way and stops with Ctrl+C.
+Logging uses NLog the same way as ReachOut.WMSMasterDataBroker: every class logs through the `standardlogger` NLog logger, which `nlog.config` writes to `logs\<date>.log` beside the executable (Debug and above, 30 days kept). When run from the console (`dotnet run`) it behaves the same way and stops with Ctrl+C.
