@@ -57,6 +57,22 @@ public sealed class RosterImportJob
                 return;
             }
 
+            // A file older than the newest one already imported (e.g. one left for retry while a newer file went
+            // through) would overwrite newer roster data, so it is recorded as skipped instead of imported
+            var fileDate = RosterFileImportRepository.ModifiedDate(file);
+            var lastImportedDate = await _fileImports.GetLastImportedDateAsync(cancellationToken);
+            if (fileDate < lastImportedDate)
+            {
+                var reason = $"Not imported, the file was modified on {fileDate:yyyy-MM-dd HH:mm:ss}, before the last imported file ({lastImportedDate:yyyy-MM-dd HH:mm:ss}).";
+                Logger.Warn("{0}: {1}", file.Name, reason);
+                if (await TryRecordAsync(file, RosterFileStatus.Skipped, new[] { reason }))
+                {
+                    await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+                }
+
+                return;
+            }
+
             Logger.Info("Processing '{0}' ({1} bytes).", file.Name, file.Size);
 
             var bytes = await session.DownloadAsync(file, cancellationToken);

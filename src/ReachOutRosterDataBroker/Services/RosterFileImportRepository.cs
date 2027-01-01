@@ -9,6 +9,9 @@ public interface IRosterFileImportRepository
     // True when this file (same name, size and modified time) was already imported
     Task<bool> IsProcessedAsync(RemoteFile file, CancellationToken cancellationToken);
 
+    // Newest FileModifiedDate of the files imported so far (Processed or ProcessedWithErrors), null when none
+    Task<DateTime?> GetLastImportedDateAsync(CancellationToken cancellationToken);
+
     Task AddAsync(RosterFileImport fileImport, CancellationToken cancellationToken);
 }
 
@@ -22,6 +25,11 @@ public sealed class RosterFileImportRepository : IRosterFileImportRepository
               AND FileSize = @FileSize
               AND (FileModifiedDate = @FileModifiedDate OR (FileModifiedDate IS NULL AND @FileModifiedDate IS NULL))
               AND Status IN (@Processed, @ProcessedWithErrors)) THEN 1 ELSE 0 END;";
+
+    private const string LastImportedDateSql = @"
+        SELECT MAX(FileModifiedDate)
+        FROM dbo.bl_RosterFileImports
+        WHERE Status IN (@Processed, @ProcessedWithErrors);";
 
     private const string InsertSql = @"
         INSERT INTO dbo.bl_RosterFileImports (FileName, FileSize, FileModifiedDate, ProcessedDate, Status, ErrorCount, ErrorDetails)
@@ -40,10 +48,19 @@ public sealed class RosterFileImportRepository : IRosterFileImportRepository
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(IsProcessedSql, connection);
         AddFileParameters(command, file.Name, file.Size, ModifiedDate(file));
-        command.Parameters.Add("@Processed", SqlDbType.NVarChar, 20).Value = RosterFileStatus.Processed;
-        command.Parameters.Add("@ProcessedWithErrors", SqlDbType.NVarChar, 20).Value = RosterFileStatus.ProcessedWithErrors;
+        AddImportedStatusParameters(command);
 
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken)) == 1;
+    }
+
+    public async Task<DateTime?> GetLastImportedDateAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(LastImportedDateSql, connection);
+        AddImportedStatusParameters(command);
+
+        return await command.ExecuteScalarAsync(cancellationToken) is DateTime date ? date : null;
     }
 
     public async Task AddAsync(RosterFileImport fileImport, CancellationToken cancellationToken)
@@ -62,6 +79,12 @@ public sealed class RosterFileImportRepository : IRosterFileImportRepository
     // Some FTP servers do not report a modified time (FluentFTP returns DateTime.MinValue)
     public static DateTime? ModifiedDate(RemoteFile file) =>
         file.Modified == DateTime.MinValue ? null : file.Modified;
+
+    private static void AddImportedStatusParameters(SqlCommand command)
+    {
+        command.Parameters.Add("@Processed", SqlDbType.NVarChar, 20).Value = RosterFileStatus.Processed;
+        command.Parameters.Add("@ProcessedWithErrors", SqlDbType.NVarChar, 20).Value = RosterFileStatus.ProcessedWithErrors;
+    }
 
     private static void AddFileParameters(SqlCommand command, string fileName, long fileSize, DateTime? modified)
     {

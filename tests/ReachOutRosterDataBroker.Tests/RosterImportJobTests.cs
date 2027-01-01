@@ -93,6 +93,37 @@ public class RosterImportJobTests
     }
 
     [Fact]
+    public async Task RunAsync_SkipsFileOlderThanLastImportedFile()
+    {
+        var session = new FakeSession(File1);
+        var repository = new FakeRepository();
+        var fileImports = new FakeFileImports { LastImportedDate = File1.Modified.AddMinutes(1) };
+        var job = CreateJob(session, new FakeReader(), repository, fileImports);
+
+        await job.RunAsync(CancellationToken.None);
+
+        Assert.Equal(0, repository.Calls);
+        Assert.Equal(new[] { "processed:a.xlsx" }, session.Moves);
+        var record = Assert.Single(fileImports.Added);
+        Assert.Equal(RosterFileStatus.Skipped, record.Status);
+        Assert.Contains("before the last imported file", record.ErrorDetails);
+    }
+
+    [Fact]
+    public async Task RunAsync_ImportsFileNewerThanLastImportedFile()
+    {
+        var session = new FakeSession(File1);
+        var repository = new FakeRepository();
+        var fileImports = new FakeFileImports { LastImportedDate = File1.Modified.AddMinutes(-1) };
+        var job = CreateJob(session, new FakeReader(), repository, fileImports);
+
+        await job.RunAsync(CancellationToken.None);
+
+        Assert.Equal(1, repository.Calls);
+        Assert.Equal(RosterFileStatus.Processed, Assert.Single(fileImports.Added).Status);
+    }
+
+    [Fact]
     public async Task RunAsync_LeavesRejectedFileInPlaceWhenHistoryCannotBeSaved()
     {
         var session = new FakeSession(File1);
@@ -159,6 +190,10 @@ public class RosterImportJobTests
         public List<RosterFileImport> Added { get; } = new();
 
         public Task<bool> IsProcessedAsync(RemoteFile file, CancellationToken cancellationToken) => Task.FromResult(AlreadyProcessed);
+
+        public DateTime? LastImportedDate { get; init; }
+
+        public Task<DateTime?> GetLastImportedDateAsync(CancellationToken cancellationToken) => Task.FromResult(LastImportedDate);
 
         public Task AddAsync(RosterFileImport fileImport, CancellationToken cancellationToken)
         {

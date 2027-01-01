@@ -30,4 +30,7 @@ public static class RosterFileStatus
 
     // The file was rejected (wrong layout, unreadable, no rows) and moved to the failed folder
     public const string Failed = "Failed";
+
+    // Not imported because it is older than the last imported file (see ErrorDetails), moved to the processed folder
+    public const string Skipped = "Skipped";
 }

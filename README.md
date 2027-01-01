@@ -4,7 +4,9 @@
 
 Every `Broker:JobIntervalMinutes` minutes (and once at startup when `Broker:RunOnStartup` is true) it:
 
-1. Connects to the FTP server and lists files in `Ftp:RemoteFolder` matching `Ftp:FilePattern` (oldest first). A file already recorded in `bl_RosterFileImports` as processed (same name, size and FTP modified time) is not imported again; it is only moved to the processed folder.
+1. Connects to the FTP server and lists files in `Ftp:RemoteFolder` matching `Ftp:FilePattern` (oldest first). Each file is checked against `bl_RosterFileImports`:
+   - Already recorded as processed (same name, size and FTP modified time): not imported again, only moved to the processed folder.
+   - Modified before the newest file already imported (highest `FileModifiedDate` with status `Processed` or `ProcessedWithErrors`): not imported, because it would overwrite newer roster data. It is recorded as `Skipped` and moved to the processed folder. This covers a file that was left for retry while a newer file was imported.
 2. Downloads each file and reads the `Master Roster` sheet with [ExcelDataReader](https://github.com/ExcelDataReader/ExcelDataReader) into `RosterFileRow` objects, which are mapped to `RosterUser` entities (`bl_RosterUsers`).
 3. Upserts the users into `dbo.bl_RosterUsers` matching on `Email`: existing rows are updated, new ones inserted. Rows are never deleted. Each row is saved in its own transaction, so a row that fails is rolled back and logged while the other rows are still saved.
    For every row the email is looked up in `ac_Users` (`LoweredEmail`, falling back to `LoweredUserName`) and its `UserId` is stored. Existing users are never modified. When no user exists one is created (UserName = Email, StoreId 1, approved, no password); it is rolled back with its roster row if that row fails. When several users share an email, a user whose `Email` matches wins over one that only matches on `UserName`; after that a non-anonymous account whose UserName is also that email wins, then an approved one, then the lowest `UserId`.
@@ -19,13 +21,14 @@ Create the tables once with [`SQL\12_31_2026_RosterTable.sql`](src/ReachOutRoste
 | `Processed` | Every row was added | 0 / NULL |
 | `ProcessedWithErrors` | Imported, but some rows were not added | Number of rows not added / one line per row with the reason |
 | `Failed` | File rejected and moved to `failed` | Reason the file was rejected, plus any rows without an email |
+| `Skipped` | Older than the last imported file, not imported, moved to `processed` | 1 / the file's date and the last imported date |
 
 FTP or database outages are not recorded there (the file is retried on the next cycle); they are only written to the log file.
 
 Failure handling:
 
 - Unusable file (sheet or expected column missing, no valid rows): logged as an error and moved to `<RemoteFolder>/failed`.
-- FTP or database problems: logged and the file stays in place, so the next cycle retries it (the upsert is idempotent).
+- FTP or database problems: logged and the file stays in place, so the next cycle retries it (the upsert is idempotent). If a newer file is imported in the meantime, the retried file is skipped (see `Skipped` above) so it never overwrites newer values.
 - Every row that is not added is logged as an error with the reason and saved in `bl_RosterFileImports.ErrorDetails`: rows without an email (row number and name), and rows the database rejects (email, name and SQL error), including values longer than their `bl_RosterUsers` column, which are rejected rather than saved shortened. If an email appears twice in a file, the later row updates the earlier one.
 
 ## Column mapping (Excel header -> `bl_RosterUsers` column)

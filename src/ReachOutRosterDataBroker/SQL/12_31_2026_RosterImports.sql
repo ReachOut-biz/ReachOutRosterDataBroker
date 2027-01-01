@@ -10,7 +10,7 @@ BEGIN
 		FileSize         BIGINT            NOT NULL,   -- Size on the FTP server (bytes)
 		FileModifiedDate DATETIME2         NULL,       -- Last modified time on the FTP server
 		ProcessedDate    DATETIME          NOT NULL CONSTRAINT DF_bl_RosterFileImports_ProcessedDate DEFAULT (GETDATE()),
-		Status           NVARCHAR(20)      NOT NULL,   -- Processed, ProcessedWithErrors, Failed
+		Status           NVARCHAR(20)      NOT NULL,   -- Processed, ProcessedWithErrors, Failed, Skipped
 		ErrorCount       INT               NOT NULL CONSTRAINT DF_bl_RosterFileImports_ErrorCount DEFAULT (0),
 		ErrorDetails     NVARCHAR(MAX)     NULL,       -- One line per error
 		CONSTRAINT PK_bl_RosterFileImports PRIMARY KEY CLUSTERED (FileImportId)
