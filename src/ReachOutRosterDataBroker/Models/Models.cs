@@ -1,14 +1,23 @@
 namespace ReachOutRosterDataBroker.Models;
 
-// Values are keyed by database column name. Strings are trimmed; empty cells are null.
-public sealed record RosterRow(int RowNumber, IReadOnlyDictionary<string, object?> Values);
+// One data row of the "Master Roster" sheet as provided in the file. Text is trimmed; empty cells are null.
+public sealed record RosterFileRow(
+    string? FirstName,
+    string? LastName,
+    string? Role,
+    string? Phone,
+    string? AddressLine1,
+    string? AddressLine2,
+    string? City,
+    string? StateProvince,
+    string? PostalCode,
+    string? Country,
+    string WorkEmail);
 
-public sealed record RosterReadResult(IReadOnlyList<RosterRow> Rows, IReadOnlyList<string> Warnings);
+public sealed record RosterReadResult(IReadOnlyList<RosterFileRow> Rows, IReadOnlyList<string> SkippedRows);
 
-public sealed record RosterImportSummary(int Inserted, int Updated, IReadOnlyList<string> Warnings)
-{
-    public int Total => Inserted + Updated;
-}
+// Errors: one message per row that could not be added
+public sealed record RosterImportSummary(int Inserted, int Updated, int UsersCreated, IReadOnlyList<string> Errors);
 
 public sealed record RemoteFile(string FullPath, string Name, long Size, DateTime Modified);
 

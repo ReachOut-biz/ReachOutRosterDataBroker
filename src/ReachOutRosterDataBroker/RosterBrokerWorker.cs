@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using NLog;
 using ReachOutRosterDataBroker.Options;
 using ReachOutRosterDataBroker.Services;
 
@@ -6,21 +7,21 @@ namespace ReachOutRosterDataBroker;
 
 public sealed class RosterBrokerWorker : BackgroundService
 {
+    private static readonly Logger Logger = LogManager.GetLogger(AppLog.StandardLogger);
+
     private readonly RosterImportJob _job;
     private readonly BrokerOptions _options;
-    private readonly ILogger<RosterBrokerWorker> _logger;
 
-    public RosterBrokerWorker(RosterImportJob job, IOptions<BrokerOptions> options, ILogger<RosterBrokerWorker> logger)
+    public RosterBrokerWorker(RosterImportJob job, IOptions<BrokerOptions> options)
     {
         _job = job;
         _options = options.Value;
-        _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var interval = TimeSpan.FromMinutes(_options.PollFrequencyMinutes);
-        _logger.LogInformation("Service started. Polling every {Interval}.", interval);
+        var interval = TimeSpan.FromMinutes(_options.JobIntervalMinutes);
+        Logger.Info("Service Started. Job runs every {0} minute(s).", _options.JobIntervalMinutes);
 
         try
         {
@@ -40,14 +41,14 @@ public sealed class RosterBrokerWorker : BackgroundService
         {
         }
 
-        _logger.LogInformation("Service stopped.");
+        Logger.Info("Service Stopped.");
     }
 
     private async Task RunOnceAsync(CancellationToken stoppingToken)
     {
         try
         {
-            _logger.LogInformation("Starting roster import cycle.");
+            Logger.Info("Starting Roster Import.");
             await _job.RunAsync(stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -57,7 +58,7 @@ public sealed class RosterBrokerWorker : BackgroundService
         catch (Exception ex)
         {
             // Never let one failed cycle (e.g. FTP unreachable) take down the service
-            _logger.LogError(ex, "Roster import cycle failed.");
+            Logger.Error(ex, "Fatal error in RunOnceAsync. {0}", ex.Message);
         }
     }
 }

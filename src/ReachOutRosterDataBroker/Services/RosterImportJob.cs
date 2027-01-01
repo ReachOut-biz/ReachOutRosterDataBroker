@@ -1,24 +1,27 @@
+using NLog;
 using ReachOutRosterDataBroker.Models;
 
 namespace ReachOutRosterDataBroker.Services;
 
 public sealed class RosterImportJob
 {
+    private static readonly Logger Logger = LogManager.GetLogger(AppLog.StandardLogger);
+
     private readonly IRosterFileSource _source;
     private readonly IRosterExcelReader _reader;
     private readonly IRosterRepository _repository;
-    private readonly ILogger<RosterImportJob> _logger;
+    private readonly IRosterFileImportRepository _fileImports;
 
     public RosterImportJob(
         IRosterFileSource source,
         IRosterExcelReader reader,
         IRosterRepository repository,
-        ILogger<RosterImportJob> logger)
+        IRosterFileImportRepository fileImports)
     {
         _source = source;
         _reader = reader;
         _repository = repository;
-        _logger = logger;
+        _fileImports = fileImports;
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -28,11 +31,11 @@ public sealed class RosterImportJob
 
         if (files.Count == 0)
         {
-            _logger.LogInformation("No roster files waiting on the FTP server.");
+            Logger.Info("No roster files waiting on the FTP server.");
             return;
         }
 
-        _logger.LogInformation("Found {Count} roster file(s) to process.", files.Count);
+        Logger.Info("Found {0} roster file(s) to process.", files.Count);
 
         foreach (var file in files)
         {
@@ -42,9 +45,35 @@ public sealed class RosterImportJob
 
     private async Task ProcessFileAsync(IRosterFileSession session, RemoteFile file, CancellationToken cancellationToken)
     {
+        // Every row not added (and the reason a file is rejected), saved to bl_RosterFileImports.ErrorDetails
+        var errors = new List<string>();
         try
         {
-            _logger.LogInformation("Processing '{File}' ({Size} bytes).", file.Name, file.Size);
+            if (await _fileImports.IsProcessedAsync(file, cancellationToken))
+            {
+                // Imported earlier but the move to the processed folder failed; do not import it again
+                Logger.Info("'{0}' was already processed, moving it to the processed folder.", file.Name);
+                await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+                return;
+            }
+
+            // A file older than the newest one already imported (e.g. one left for retry while a newer file went
+            // through) would overwrite newer roster data, so it is recorded as skipped instead of imported
+            var fileDate = RosterFileImportRepository.ModifiedDate(file);
+            var lastImportedDate = await _fileImports.GetLastImportedDateAsync(cancellationToken);
+            if (fileDate < lastImportedDate)
+            {
+                var reason = $"Not imported, the file was modified on {fileDate:yyyy-MM-dd HH:mm:ss}, before the last imported file ({lastImportedDate:yyyy-MM-dd HH:mm:ss}).";
+                Logger.Warn("{0}: {1}", file.Name, reason);
+                if (await TryRecordAsync(file, RosterFileStatus.Skipped, new[] { reason }))
+                {
+                    await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+                }
+
+                return;
+            }
+
+            Logger.Info("Processing '{0}' ({1} bytes).", file.Name, file.Size);
 
             var bytes = await session.DownloadAsync(file, cancellationToken);
             RosterReadResult read;
@@ -59,20 +88,26 @@ public sealed class RosterImportJob
                 throw new RosterFileException($"The file could not be read as an Excel workbook: {ex.Message}");
             }
 
-            if (read.Rows.Count == 0)
+            errors.AddRange(read.SkippedRows);
+
+            var users = RosterUserMapper.ToEntities(read.Rows);
+            if (users.Count == 0)
             {
                 throw new RosterFileException("The file contains no valid roster rows.");
             }
 
-            LogWarnings(file, read.Warnings);
-            var summary = await _repository.UpsertAsync(read.Rows, cancellationToken);
-            LogWarnings(file, summary.Warnings);
+            var summary = await _repository.UpsertAsync(users, cancellationToken);
+            errors.AddRange(summary.Errors);
 
-            _logger.LogInformation(
-                "Imported '{File}': {Inserted} inserted, {Updated} updated, {Warnings} warning(s).",
-                file.Name, summary.Inserted, summary.Updated, read.Warnings.Count + summary.Warnings.Count);
+            LogErrors(file, errors);
+            Logger.Info(
+                "Imported '{0}': {1} inserted, {2} updated, {3} new user(s) created, {4} row(s) not added.",
+                file.Name, summary.Inserted, summary.Updated, summary.UsersCreated, errors.Count);
 
-            await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+            if (await TryRecordAsync(file, errors.Count == 0 ? RosterFileStatus.Processed : RosterFileStatus.ProcessedWithErrors, errors))
+            {
+                await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -80,25 +115,54 @@ public sealed class RosterImportJob
         }
         catch (RosterFileException ex)
         {
-            _logger.LogError(ex, "Roster file '{File}' was rejected: {Reason}", file.Name, ex.Message);
-            await TryMoveAsync(() => session.MoveToFailedAsync(file, cancellationToken), file, "failed");
+            LogErrors(file, errors);
+            Logger.Error(ex, "Roster file '{0}' was rejected. {1}", file.Name, ex.Message);
+            errors.Insert(0, ex.Message);
+            if (await TryRecordAsync(file, RosterFileStatus.Failed, errors))
+            {
+                await TryMoveAsync(() => session.MoveToFailedAsync(file, cancellationToken), file, "failed");
+            }
         }
         catch (Exception ex)
         {
             // Likely transient (FTP/database unavailable): leave the file in place so the next cycle retries it
-            _logger.LogError(ex, "Roster file '{File}' could not be imported; it will be retried on the next cycle.", file.Name);
+            Logger.Error(ex, "Fatal error in ProcessFileAsync for '{0}', it will be retried on the next cycle. {1}", file.Name, ex.Message);
         }
     }
 
-    private void LogWarnings(RemoteFile file, IEnumerable<string> warnings)
+    private static void LogErrors(RemoteFile file, IEnumerable<string> errors)
     {
-        foreach (var warning in warnings)
+        foreach (var error in errors)
         {
-            _logger.LogWarning("{File}: {Warning}", file.Name, warning);
+            Logger.Error("{0}: {1}", file.Name, error);
         }
     }
 
-    private async Task TryMoveAsync(Func<Task> move, RemoteFile file, string destination)
+    // Writes the file's row to bl_RosterFileImports. When it cannot be saved the file is left in place, so the next
+    // cycle processes it again (the upsert is repeatable) and records it then.
+    private async Task<bool> TryRecordAsync(RemoteFile file, string status, IReadOnlyCollection<string> errors)
+    {
+        try
+        {
+            await _fileImports.AddAsync(new RosterFileImport
+            {
+                FileName = file.Name,
+                FileSize = file.Size,
+                FileModifiedDate = RosterFileImportRepository.ModifiedDate(file),
+                Status = status,
+                ErrorCount = errors.Count,
+                ErrorDetails = errors.Count == 0 ? null : string.Join(Environment.NewLine, errors)
+            }, CancellationToken.None);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(ex, "Fatal error in TryRecordAsync, could not save '{0}' to bl_RosterFileImports, it will be retried on the next cycle. {1}", file.Name, ex.Message);
+            return false;
+        }
+    }
+
+    private static async Task TryMoveAsync(Func<Task> move, RemoteFile file, string destination)
     {
         try
         {
@@ -107,7 +171,7 @@ public sealed class RosterImportJob
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // An already imported file being re-imported is harmless (upsert), but surface it
-            _logger.LogError(ex, "Could not move '{File}' to the {Destination} folder.", file.Name, destination);
+            Logger.Error(ex, "Fatal error in TryMoveAsync, could not move '{0}' to the {1} folder. {2}", file.Name, destination, ex.Message);
         }
     }
 }

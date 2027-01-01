@@ -6,28 +6,28 @@ namespace ReachOutRosterDataBroker.Tests;
 public class RosterExcelReaderTests
 {
     [Fact]
-    public void Read_MapsExcelColumnsToDatabaseColumns()
+    public void Read_MapsSheetColumnsToRow()
     {
         using var file = BuildWorkbook("Master Roster", Headers, Person("Laura", "Anderson", "laura_anderson@vrtx.com"));
 
         var result = CreateReader().Read(file);
 
         var row = Assert.Single(result.Rows);
-        Assert.Equal(2, row.RowNumber);
-        Assert.Equal("Laura", row.Values["FirstName"]);
-        Assert.Equal("Anderson", row.Values["LastName"]);
-        Assert.Equal("PTAM", row.Values["JobTitle"]);
-        Assert.Equal("+1 (828) 9894784", row.Values["PhoneNumber"]);
-        Assert.Equal("12 E Owl Creek Lane", row.Values["AssayShippingStreetAddress1"]);
-        Assert.Equal("Fairview", row.Values["AssayShippingCity"]);
-        Assert.Equal("North Carolina", row.Values["AssayShippingState"]);
-        Assert.Equal("28730", row.Values["AssayShippingPostalCode"]);
-        Assert.Equal("laura_anderson@vrtx.com", row.Values["Email"]);
-        Assert.DoesNotContain("Country", row.Values.Keys);
+        Assert.Equal("Laura", row.FirstName);
+        Assert.Equal("Anderson", row.LastName);
+        Assert.Equal("PTAM", row.Role);
+        Assert.Equal("+1 (828) 9894784", row.Phone);
+        Assert.Equal("12 E Owl Creek Lane", row.AddressLine1);
+        Assert.Null(row.AddressLine2);
+        Assert.Equal("Fairview", row.City);
+        Assert.Equal("North Carolina", row.StateProvince);
+        Assert.Equal("28730", row.PostalCode);
+        Assert.Equal("United States of America", row.Country);
+        Assert.Equal("laura_anderson@vrtx.com", row.WorkEmail);
     }
 
     [Fact]
-    public void Read_TreatsZeroInAddressLine2AsEmpty()
+    public void Read_KeepsAddressLine2AsProvided()
     {
         using var file = BuildWorkbook("Master Roster", Headers,
             Person("A", "One", "a@vrtx.com", line2: 0),
@@ -35,47 +35,32 @@ public class RosterExcelReaderTests
 
         var result = CreateReader().Read(file);
 
-        Assert.Null(result.Rows[0].Values["AssayShippingStreetAddress2"]);
-        Assert.Equal("Apt 4", result.Rows[1].Values["AssayShippingStreetAddress2"]);
+        Assert.Equal("0", result.Rows[0].AddressLine2);
+        Assert.Equal("Apt 4", result.Rows[1].AddressLine2);
     }
 
     [Fact]
-    public void Read_PadsNumericPostalCodeWithLeadingZeros()
+    public void Read_KeepsNumericPostalCodeAsProvided()
     {
         using var file = BuildWorkbook("Master Roster", Headers, Person("A", "One", "a@vrtx.com", zip: 2134));
 
         var result = CreateReader().Read(file);
 
-        Assert.Equal("02134", result.Rows[0].Values["AssayShippingPostalCode"]);
+        Assert.Equal("2134", result.Rows[0].PostalCode);
     }
 
     [Fact]
-    public void Read_SkipsBlankRowsAndRowsWithoutValidEmail()
+    public void Read_SkipsBlankRowsAndRowsWithoutEmail()
     {
         using var file = BuildWorkbook("Master Roster", Headers,
             Person("A", "One", "a@vrtx.com"),
             new object?[Headers.Length],
-            Person("B", "Two", "not-an-email"),
             Person("C", "Three", ""));
 
         var result = CreateReader().Read(file);
 
         Assert.Single(result.Rows);
-        Assert.Equal(2, result.Warnings.Count);
-    }
-
-    [Fact]
-    public void Read_LastDuplicateEmailWins()
-    {
-        using var file = BuildWorkbook("Master Roster", Headers,
-            Person("Old", "Name", "dup@vrtx.com"),
-            Person("New", "Name", "DUP@vrtx.com"));
-
-        var result = CreateReader().Read(file);
-
-        var row = Assert.Single(result.Rows);
-        Assert.Equal("New", row.Values["FirstName"]);
-        Assert.Single(result.Warnings);
+        Assert.Contains("Row 4 (C Three) not added", Assert.Single(result.SkippedRows));
     }
 
     [Fact]
