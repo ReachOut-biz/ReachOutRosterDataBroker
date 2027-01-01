@@ -15,9 +15,10 @@ public sealed class RosterRepository : IRosterRepository
     private const int StoreId = 1;
 
     // Per roster user:
-    // 1. Find the ac_Users user by email. Existing users are never modified. When an email belongs to several
-    //    users (aliases, test accounts) prefer a real account whose UserName is that email, then an approved
-    //    one, then the oldest. When none exists, create one.
+    // 1. Find the ac_Users user by email (LoweredEmail). Only when no user has that email, fall back to a user whose
+    //    UserName is that email. Existing users are never modified. When several users match, prefer a real
+    //    (non-anonymous) account whose UserName is also that email, then an approved one, then the oldest.
+    //    When none exists, create one.
     // 2. Update the bl_RosterUsers row with the same Email, or insert it.
     private const string UpsertSql = @"
         SET NOCOUNT ON;
@@ -27,10 +28,9 @@ public sealed class RosterRepository : IRosterRepository
         FROM dbo.ac_Users
         WHERE LoweredEmail = @LoweredEmail OR LoweredUserName = @LoweredEmail
         ORDER BY
+            CASE WHEN LoweredEmail = @LoweredEmail THEN 0 ELSE 1 END,
             IsAnonymous,
-            CASE WHEN LoweredEmail = @LoweredEmail AND LoweredUserName = @LoweredEmail THEN 0
-                 WHEN LoweredEmail = @LoweredEmail THEN 1
-                 ELSE 2 END,
+            CASE WHEN LoweredUserName = @LoweredEmail THEN 0 ELSE 1 END,
             IsApproved DESC,
             UserId;
 
@@ -89,19 +89,20 @@ public sealed class RosterRepository : IRosterRepository
         await using var command = new SqlCommand(UpsertSql, connection) { CommandTimeout = 120 };
 
         command.Parameters.Add("@StoreId", SqlDbType.Int).Value = StoreId;
-        // Sizes match the bl_RosterUsers columns
-        var email = AddText(command, "@Email", 255);
-        var loweredEmail = AddText(command, "@LoweredEmail", 255);
-        var firstName = AddText(command, "@FirstName", 50);
-        var lastName = AddText(command, "@LastName", 50);
-        var roleName = AddText(command, "@RoleName", 50);
-        var phone = AddText(command, "@Phone", 30);
-        var addressLine1 = AddText(command, "@AddressLine1", 150);
-        var addressLine2 = AddText(command, "@AddressLine2", 150);
-        var city = AddText(command, "@City", 100);
-        var stateProvince = AddText(command, "@StateProvince", 100);
-        var postalCode = AddText(command, "@PostalCode", 20);
-        var country = AddText(command, "@Country", 100);
+        // Larger than any column on purpose: SqlClient silently cuts values to the parameter size, whereas SQL Server
+        // rejects a value longer than its column, so the row is rolled back and reported instead of saved shortened
+        var email = AddText(command, "@Email");
+        var loweredEmail = AddText(command, "@LoweredEmail");
+        var firstName = AddText(command, "@FirstName");
+        var lastName = AddText(command, "@LastName");
+        var roleName = AddText(command, "@RoleName");
+        var phone = AddText(command, "@Phone");
+        var addressLine1 = AddText(command, "@AddressLine1");
+        var addressLine2 = AddText(command, "@AddressLine2");
+        var city = AddText(command, "@City");
+        var stateProvince = AddText(command, "@StateProvince");
+        var postalCode = AddText(command, "@PostalCode");
+        var country = AddText(command, "@Country");
 
         int inserted = 0, updated = 0, usersCreated = 0;
         var errors = new List<string>();
@@ -162,8 +163,8 @@ public sealed class RosterRepository : IRosterRepository
         return new RosterImportSummary(inserted, updated, usersCreated, errors);
     }
 
-    private static SqlParameter AddText(SqlCommand command, string name, int size) =>
-        command.Parameters.Add(name, SqlDbType.NVarChar, size);
+    private static SqlParameter AddText(SqlCommand command, string name) =>
+        command.Parameters.Add(name, SqlDbType.NVarChar, 4000);
 
     private static object DbValue(string? value) => (object?)value ?? DBNull.Value;
 }

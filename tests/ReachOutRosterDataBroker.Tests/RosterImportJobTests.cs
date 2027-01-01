@@ -79,6 +79,32 @@ public class RosterImportJobTests
     }
 
     [Fact]
+    public async Task RunAsync_LeavesImportedFileInPlaceWhenHistoryCannotBeSaved()
+    {
+        var session = new FakeSession(File1);
+        var repository = new FakeRepository();
+        var fileImports = new FakeFileImports { ThrowOnAdd = true };
+        var job = CreateJob(session, new FakeReader(), repository, fileImports);
+
+        await job.RunAsync(CancellationToken.None);
+
+        Assert.Equal(1, repository.Calls);
+        Assert.Empty(session.Moves);
+    }
+
+    [Fact]
+    public async Task RunAsync_LeavesRejectedFileInPlaceWhenHistoryCannotBeSaved()
+    {
+        var session = new FakeSession(File1);
+        var fileImports = new FakeFileImports { ThrowOnAdd = true };
+        var job = CreateJob(session, new FakeReader { Throw = new RosterFileException("bad layout") }, new FakeRepository(), fileImports);
+
+        await job.RunAsync(CancellationToken.None);
+
+        Assert.Empty(session.Moves);
+    }
+
+    [Fact]
     public async Task RunAsync_LeavesFileInPlaceWhenDatabaseFails()
     {
         var session = new FakeSession(File1);
@@ -128,12 +154,19 @@ public class RosterImportJobTests
     {
         public bool AlreadyProcessed { get; init; }
 
+        public bool ThrowOnAdd { get; init; }
+
         public List<RosterFileImport> Added { get; } = new();
 
         public Task<bool> IsProcessedAsync(RemoteFile file, CancellationToken cancellationToken) => Task.FromResult(AlreadyProcessed);
 
         public Task AddAsync(RosterFileImport fileImport, CancellationToken cancellationToken)
         {
+            if (ThrowOnAdd)
+            {
+                throw new InvalidOperationException("history table missing");
+            }
+
             Added.Add(fileImport);
             return Task.CompletedTask;
         }

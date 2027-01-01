@@ -88,8 +88,10 @@ public sealed class RosterImportJob
                 "Imported '{0}': {1} inserted, {2} updated, {3} new user(s) created, {4} row(s) not added.",
                 file.Name, summary.Inserted, summary.Updated, summary.UsersCreated, errors.Count);
 
-            await TryRecordAsync(file, errors.Count == 0 ? RosterFileStatus.Processed : RosterFileStatus.ProcessedWithErrors, errors);
-            await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+            if (await TryRecordAsync(file, errors.Count == 0 ? RosterFileStatus.Processed : RosterFileStatus.ProcessedWithErrors, errors))
+            {
+                await TryMoveAsync(() => session.MoveToProcessedAsync(file, cancellationToken), file, "processed");
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -100,8 +102,10 @@ public sealed class RosterImportJob
             LogErrors(file, errors);
             Logger.Error(ex, "Roster file '{0}' was rejected. {1}", file.Name, ex.Message);
             errors.Insert(0, ex.Message);
-            await TryRecordAsync(file, RosterFileStatus.Failed, errors);
-            await TryMoveAsync(() => session.MoveToFailedAsync(file, cancellationToken), file, "failed");
+            if (await TryRecordAsync(file, RosterFileStatus.Failed, errors))
+            {
+                await TryMoveAsync(() => session.MoveToFailedAsync(file, cancellationToken), file, "failed");
+            }
         }
         catch (Exception ex)
         {
@@ -118,8 +122,9 @@ public sealed class RosterImportJob
         }
     }
 
-    // Writes the file's row to bl_RosterFileImports; a failure here is logged but does not undo the import
-    private async Task TryRecordAsync(RemoteFile file, string status, IReadOnlyCollection<string> errors)
+    // Writes the file's row to bl_RosterFileImports. When it cannot be saved the file is left in place, so the next
+    // cycle processes it again (the upsert is repeatable) and records it then.
+    private async Task<bool> TryRecordAsync(RemoteFile file, string status, IReadOnlyCollection<string> errors)
     {
         try
         {
@@ -132,10 +137,12 @@ public sealed class RosterImportJob
                 ErrorCount = errors.Count,
                 ErrorDetails = errors.Count == 0 ? null : string.Join(Environment.NewLine, errors)
             }, CancellationToken.None);
+            return true;
         }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Fatal error in TryRecordAsync, could not save '{0}' to bl_RosterFileImports. {1}", file.Name, ex.Message);
+            Logger.Error(ex, "Fatal error in TryRecordAsync, could not save '{0}' to bl_RosterFileImports, it will be retried on the next cycle. {1}", file.Name, ex.Message);
+            return false;
         }
     }
 
